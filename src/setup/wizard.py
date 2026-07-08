@@ -60,7 +60,11 @@ def configure_ai() -> Optional[AIConfig]:
         default="openai",
     )
 
-    model = Prompt.ask("Model name", default="deepseek-chat" if provider in ("openai", "deepseek") else "")
+    model = Prompt.ask(
+        "Model name",
+        default="glm-5.2" if provider == "cannbot"
+        else ("deepseek-chat" if provider in ("openai", "deepseek") else ""),
+    )
 
     base_url = Prompt.ask("Base URL (leave empty for default)", default="")
 
@@ -73,6 +77,7 @@ def configure_ai() -> Optional[AIConfig]:
         "doubao": "DOUBAO_API_KEY",
         "minimax": "MINIMAX_API_KEY",
         "deepseek": "DEEPSEEK_API_KEY",
+        "cannbot": "CANNBOT_API_KEY",
     }
     api_key_env = Prompt.ask(
         "API key environment variable name",

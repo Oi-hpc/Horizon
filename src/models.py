@@ -52,6 +52,7 @@ class AIProvider(str, Enum):
     MINIMAX = "minimax"
     DEEPSEEK = "deepseek"
     OLLAMA = "ollama"
+    CANNBOT = "cannbot"
 
 
 class AIConfig(BaseModel):
@@ -70,6 +71,9 @@ class AIConfig(BaseModel):
     # Azure OpenAI specific; required when provider == AZURE
     azure_endpoint_env: Optional[str] = None
     api_version: Optional[str] = None
+    # CANNBot specific: CLI device identifier sent during vkey authentication.
+    # If unset, a stable MAC is derived from the vkey.
+    mac: Optional[str] = None
 
 
 class GitHubSourceConfig(BaseModel):

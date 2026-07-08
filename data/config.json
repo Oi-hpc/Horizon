@@ -1,20 +1,16 @@
 {
   "version": "1.0",
-  "ai": {
-    "provider": "anthropic",
-    "model": "glm-5",
-    "base_url": "https://dashscope.aliyuncs.com/apps/anthropic",
-    "api_key_env": "MY_API_KEY",
+    "ai": {
+    "provider": "cannbot",
+    "model": "glm-5.2",
+    "base_url": "https://cannbot.hicann.cn/gateway/compatible-mode/v1",
+    "api_key_env": "CANNBOT_API_KEY",
     "temperature": 0.3,
     "max_tokens": 8192,
     "throttle_sec": 0.0,
     "analysis_concurrency": 1,
     "enrichment_concurrency": 1,
-    "languages": [
-      "zh"
-    ],
-    "azure_endpoint_env": null,
-    "api_version": null
+    "languages": ["zh"]
   },
   "sources": {
     "github": [

@@ -84,6 +84,21 @@ Available models: `MiniMax-M2.7`, `MiniMax-M2.7-highspeed`, `MiniMax-M2.5`, `Min
 
 Use the [DashScope compatible-mode](https://help.aliyun.com/zh/dashscope/developer-reference/use-dashscope-by-calling-openai-api) endpoint. Set `DASHSCOPE_API_KEY` in your `.env`. Optional: set `base_url` to override the default `https://dashscope.aliyuncs.com/compatible-mode/v1`.
 
+**CANNBot** (Huawei CANN gateway, OpenAI-compatible):
+
+```json
+{
+  "ai": {
+    "provider": "cannbot",
+    "model": "glm-5.2",
+    "api_key_env": "CANNBOT_API_KEY",
+    "base_url": "https://cannbot.hicann.cn/gateway/compatible-mode/v1"
+  }
+}
+```
+
+CANNBot does **not** accept the vkey as a standard `Authorization: Bearer` token. The client exchanges the vkey for an access token via the gateway's auth endpoint (`x-api-vkey` header) and then sends both `Authorization: Bearer <token>` and `x-api-vkey: <vkey>` on each call — this happens automatically. Set `CANNBOT_API_KEY` (the `vk-...` virtual key) in your `.env`. The `base_url` above is the default and may be omitted. Optional: set `mac` to override the derived CLI device identifier used during authentication.
+
 ### AI throttling
 
 If your model has a strict per-minute request cap, you can slow the scorer down in `data/config.json`:

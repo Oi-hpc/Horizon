@@ -1,9 +1,13 @@
 """AI client abstraction supporting multiple providers."""
 
+import hashlib
 import os
 from abc import ABC, abstractmethod
 from typing import Optional
+
+import httpx
 from openai import AsyncAzureOpenAI, AsyncOpenAI
+from openai import AuthenticationError as OpenAIAuthenticationError
 from anthropic import AsyncAnthropic
 from google import genai
 from google.genai import types
@@ -250,6 +254,134 @@ class OpenAIClient(AIClient):
         )
 
 
+class CannbotClient(OpenAIClient):
+    """Client for the CANNBot gateway (OpenAI-compatible, vkey-authenticated).
+
+    CANNBot does not accept the vkey as a Bearer token. The gateway requires a
+    two-step handshake: exchange the vkey for an access token, then call the
+    OpenAI-compatible endpoint with both ``Authorization: Bearer <token>`` and
+    ``x-api-vkey: <vkey>`` headers. This client performs the exchange lazily,
+    caches the (long-lived) token for the process lifetime, and transparently
+    re-authenticates once on a 401. The actual completion request reuses
+    ``OpenAIClient._do_request`` (response_format, temperature fallback, etc.).
+    """
+
+    _CANNBOT_DEFAULT_BASE_URL = "https://cannbot.hicann.cn/gateway/compatible-mode/v1"
+    _CANNBOT_AUTH_URL = "https://cannbot.hicann.cn/cannbot/api/auth/authenticate"
+
+    def __init__(self, config: AIConfig):
+        """Initialize CANNBot client.
+
+        Args:
+            config: AI configuration
+
+        Raises:
+            ValueError: If the vkey environment variable is unset.
+        """
+        self.config = config
+
+        vkey = os.getenv(config.api_key_env)
+        if not vkey:
+            raise ValueError(f"Missing API key: {config.api_key_env}")
+
+        self._vkey = vkey
+        self._mac = config.mac or self._derive_mac(vkey)
+        # Token / SDK client are built lazily on first request so that client
+        # construction never triggers a network call (and stays cheap to mock).
+        # ``self.client`` is the attribute OpenAIClient._do_request reads, so it
+        # doubles as our cache sentinel (None => not authenticated yet).
+        self._access_token: Optional[str] = None
+        self.client = None
+
+        self.model = config.model
+        self.temperature = config.temperature
+        self.max_tokens = config.max_tokens
+        self.provider = config.provider.value
+        self._supports_temperature = True
+
+    @staticmethod
+    def _derive_mac(vkey: str) -> str:
+        """Derive a stable, per-key CLI device identifier from the vkey.
+
+        CANNBot's auth endpoint accepts any ``mac`` for ``type: cli``; deriving
+        it from the vkey gives each key a stable, unique identity without
+        requiring configuration.
+        """
+        digest = hashlib.sha256(vkey.encode("utf-8")).digest()[:6]
+        return ":".join(f"{b:02x}" for b in digest)
+
+    async def _ensure_token(self) -> None:
+        """Exchange the vkey for an access token and build the SDK client.
+
+        Cached for the process lifetime: the gateway returns a ~100-year
+        token, so no TTL logic is needed. ``self.client`` being set is the
+        cache sentinel.
+        """
+        if self.client is not None:
+            return
+
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            resp = await http.post(
+                self._CANNBOT_AUTH_URL,
+                headers={
+                    "x-api-vkey": self._vkey,
+                    "Content-Type": "application/json",
+                },
+                json={"type": "cli", "mac": self._mac},
+            )
+        resp.raise_for_status()
+        payload = resp.json()
+        token = payload.get("accessToken")
+        if not token:
+            raise RuntimeError(
+                f"CANNBot auth returned no accessToken: {payload!r}"
+            )
+
+        self._access_token = token
+        base_url = self.config.base_url or self._CANNBOT_DEFAULT_BASE_URL
+        self.client = AsyncOpenAI(
+            api_key=token,
+            base_url=base_url,
+            default_headers={"x-api-vkey": self._vkey},
+        )
+
+    async def _reset_token(self) -> None:
+        """Drop the cached token/client so the next call re-authenticates."""
+        self._access_token = None
+        self.client = None
+
+    async def complete(
+        self,
+        system: str,
+        user: str,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """Generate completion via the CANNBot gateway.
+
+        Authenticates up front, and re-authenticates once if the gateway
+        returns a 401 (defensive fallback for mid-run token expiry).
+        """
+        await self._ensure_token()
+        try:
+            return await super().complete(
+                system=system,
+                user=user,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except OpenAIAuthenticationError:
+            # Token may have been invalidated mid-run: refresh once and retry.
+            await self._reset_token()
+            await self._ensure_token()
+            return await super().complete(
+                system=system,
+                user=user,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+
 class AzureOpenAIClient(AIClient):
     """Client for Azure OpenAI deployments.
 
@@ -475,5 +607,7 @@ def create_ai_client(config: AIConfig) -> AIClient:
         AIProvider.OLLAMA,
     }:
         return OpenAIClient(config)
+    elif config.provider == AIProvider.CANNBOT:
+        return CannbotClient(config)
     else:
         raise ValueError(f"Unsupported AI provider: {config.provider}")
