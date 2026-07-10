@@ -3,12 +3,11 @@
 import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict
-from urllib.parse import urlparse
+from typing import Any, List, Dict
 import httpx
 from rich.console import Console
 
-from .models import Config, ContentItem
+from .models import Config, ContentItem, DedupConfig
 from .storage.manager import StorageManager
 from .services.email import EmailManager
 from .services.webhook import WebhookNotifier
@@ -26,6 +25,7 @@ from .ai.summarizer import DailySummarizer
 from .ai.enricher import ContentEnricher
 from .ai.classifier import ContentClassifier
 from .ai.tokens import get_usage_snapshot
+from .ai.deduplicator import NewsDeduplicator, normalize_url
 from .exporter import build_news_export
 from .time_utils import report_date, to_report_time
 
@@ -174,6 +174,7 @@ class HorizonOrchestrator:
             if config.webhook and config.webhook.enabled
             else None
         )
+        self._last_dedup_audit: Dict[str, Any] = {}
 
     async def run(self, force_hours: int = None) -> None:
         """Execute the complete workflow.
@@ -182,6 +183,7 @@ class HorizonOrchestrator:
             force_hours: Optional override for time window in hours
         """
         self.console.print("[bold cyan]🌅 Horizon - Starting aggregation...[/bold cyan]\n")
+        self._last_dedup_audit = {}
 
         # Check email subscriptions if configured
         if (
@@ -224,24 +226,31 @@ class HorizonOrchestrator:
             analyzed_items = await self._analyze_content(merged_items)
             self.console.print(f"🤖 Analyzed {len(analyzed_items)} items with AI\n")
 
-            # 5. Filter by score threshold, with optional per-category rules.
-            important_items = self._select_important_items(analyzed_items)
-
+            # 5. Apply score thresholds first, without category caps. This leaves
+            # room for deduplication to refill category slots with unique items.
+            score_eligible_items = self._score_filter_items(analyzed_items)
             self.console.print(
-                f"Selected {len(important_items)} items after score filters "
+                f"{len(score_eligible_items)} items passed score filters "
                 f"({self._score_filter_summary()})\n"
             )
 
-            # 5.5 Semantic deduplication: drop items covering the same topic
-            deduped_items = await self.merge_topic_duplicates(important_items)
-            if len(deduped_items) < len(important_items):
+            # 5.5 Current-run event deduplication happens before category caps.
+            deduped_items = await self.merge_topic_duplicates(score_eligible_items)
+            if len(deduped_items) < len(score_eligible_items):
                 self.console.print(
-                    f"🧹 Removed {len(important_items) - len(deduped_items)} topic duplicates "
-                    f"→ {len(deduped_items)} unique items\n"
+                    f"🧹 Removed {len(score_eligible_items) - len(deduped_items)} "
+                    f"current-run duplicates → {len(deduped_items)} candidates\n"
                 )
-            important_items = deduped_items
 
-            # 5.6 Optional second-stage Twitter reply expansion + targeted re-analysis
+            # 5.6 Suppress high-confidence repeats from recent runs, then apply
+            # category caps to the genuinely unique candidate set.
+            deduped_items = await self._filter_historical_duplicates(deduped_items)
+            important_items = self._apply_category_limits(deduped_items)
+            self.console.print(
+                f"Selected {len(important_items)} items after dedup and category limits\n"
+            )
+
+            # 5.7 Optional second-stage Twitter reply expansion + targeted re-analysis
             await self._expand_twitter_discussion(important_items)
 
             # Show per-sub-source selection breakdown
@@ -259,8 +268,11 @@ class HorizonOrchestrator:
             # 7. Classify selected items into briefing sections
             await self._classify_important_items(important_items)
 
-            # 8. Export selected items as structured JSON for downstream workflows
+            # Keep a compact event history and an auditable record of decisions.
             today = report_date()
+            self._persist_dedup_state(important_items, today)
+
+            # 8. Export selected items as structured JSON for downstream workflows
             self._export_structured_items(
                 important_items=important_items,
                 date=today,
@@ -367,14 +379,14 @@ class HorizonOrchestrator:
             since = datetime.now(timezone.utc) - timedelta(hours=hours)
         return since
 
-    def _select_important_items(self, analyzed_items: List[ContentItem]) -> List[ContentItem]:
+    def _score_filter_items(self, analyzed_items: List[ContentItem]) -> List[ContentItem]:
+        """Apply score thresholds without consuming category limits."""
         default_threshold = self.config.filtering.ai_score_threshold
         category_thresholds = (
             getattr(self.config.filtering, "category_score_thresholds", {}) or {}
         )
-        category_limits = getattr(self.config.filtering, "category_limits", {}) or {}
 
-        grouped_items: Dict[str, List[ContentItem]] = defaultdict(list)
+        selected_items: List[ContentItem] = []
         for item in analyzed_items:
             if item.ai_score is None:
                 continue
@@ -382,7 +394,16 @@ class HorizonOrchestrator:
             category = infer_filter_category(item)
             threshold = category_thresholds.get(category, default_threshold)
             if item.ai_score >= threshold:
-                grouped_items[category].append(item)
+                selected_items.append(item)
+
+        return sorted(selected_items, key=lambda x: x.ai_score or 0, reverse=True)
+
+    def _apply_category_limits(self, items: List[ContentItem]) -> List[ContentItem]:
+        """Apply per-category caps after all duplicate filtering is complete."""
+        category_limits = getattr(self.config.filtering, "category_limits", {}) or {}
+        grouped_items: Dict[str, List[ContentItem]] = defaultdict(list)
+        for item in items:
+            grouped_items[infer_filter_category(item)].append(item)
 
         selected_items: List[ContentItem] = []
         for category, items in grouped_items.items():
@@ -394,6 +415,105 @@ class HorizonOrchestrator:
 
         selected_items.sort(key=lambda x: x.ai_score or 0, reverse=True)
         return selected_items
+
+    def _select_important_items(self, analyzed_items: List[ContentItem]) -> List[ContentItem]:
+        """Apply the legacy score-and-cap selection API."""
+        return self._apply_category_limits(self._score_filter_items(analyzed_items))
+
+    def _dedup_config(self) -> DedupConfig:
+        config = getattr(self.config, "dedup", None)
+        return config if isinstance(config, DedupConfig) else DedupConfig()
+
+    def _make_deduplicator(self, client: Any) -> NewsDeduplicator:
+        return NewsDeduplicator(
+            client=client,
+            config=self._dedup_config(),
+            category_resolver=infer_filter_category,
+        )
+
+    async def _filter_historical_duplicates(self, items: List[ContentItem]) -> List[ContentItem]:
+        """Apply the recent-history gate, failing open on storage or AI errors."""
+        config = self._dedup_config()
+        if not config.enabled or not items:
+            return items
+        if not hasattr(self.storage, "load_dedup_history"):
+            return items
+
+        try:
+            history = self.storage.load_dedup_history()
+            if not history.get("events"):
+                return items
+            client = create_ai_client(self.config.ai)
+            result = await self._make_deduplicator(client).deduplicate_against_history(
+                items, history
+            )
+            self._last_dedup_audit["history"] = result["audit"]
+            removed = len(result["audit"].get("would_remove_ids", []))
+            if removed:
+                mode_label = "would suppress" if config.mode == "audit" else "suppressed"
+                self.console.print(
+                    f"🕘 Historical dedup: {mode_label} {removed} repeated items\n"
+                )
+            return result["items"]
+        except Exception as exc:
+            self._last_dedup_audit.setdefault("history", {})["errors"] = [str(exc)]
+            self.console.print(f"[yellow]  history dedup failed, passing items through: {exc}[/yellow]")
+            return items
+
+    def _persist_dedup_state(self, items: List[ContentItem], date: str) -> None:
+        """Persist event representatives and the run-level dedup audit."""
+        config = self._dedup_config()
+        if not config.enabled or not hasattr(self.storage, "load_dedup_history"):
+            return
+        try:
+            history = self.storage.load_dedup_history()
+            # Updating history is deterministic and does not need another AI call.
+            updated = self._make_deduplicator(None).update_history(history, items)
+            self.storage.save_dedup_history(updated)
+            current_audit = self._last_dedup_audit.get("current", {})
+            history_audit = self._last_dedup_audit.get("history", {})
+            category_counts: Dict[str, int] = defaultdict(int)
+            dedup_group_counts: Dict[str, int] = defaultdict(int)
+            for item in items:
+                category_counts[infer_filter_category(item)] += 1
+                group_id = item.metadata.get("dedup_group")
+                if group_id:
+                    dedup_group_counts[str(group_id)] += 1
+            residual_duplicates = sum(
+                max(0, count - 1) for count in dedup_group_counts.values()
+            )
+            output_repetition_rate = (
+                residual_duplicates / len(items) if items else 0.0
+            )
+            audit = {
+                "date": date,
+                "mode": config.mode,
+                "current": current_audit,
+                "history": history_audit,
+                "emitted_count": len(items),
+                "metrics": {
+                    "current_run_input_count": current_audit.get("input_count", 0),
+                    "current_run_would_remove_count": len(
+                        current_audit.get("would_remove_ids", [])
+                    ),
+                    "current_run_removed_count": len(current_audit.get("removed_ids", [])),
+                    "historical_would_suppress_count": len(
+                        history_audit.get("would_remove_ids", [])
+                    ),
+                    "historical_suppressed_count": len(history_audit.get("removed_ids", [])),
+                    "per_category_counts": dict(sorted(category_counts.items())),
+                    # These three quality metrics require a labeled replay set;
+                    # the audit artifact is the input for that evaluation.
+                    "duplicate_precision": None,
+                    "duplicate_recall": None,
+                    "false_merge_rate": None,
+                    "output_repetition_rate": output_repetition_rate,
+                },
+            }
+            path = self.storage.save_dedup_audit(date, audit)
+            self.console.print(f"🧾 Saved dedup audit to: {path}\n")
+        except Exception as exc:
+            self.console.print(f"[yellow]  failed to persist dedup state: {exc}[/yellow]")
 
     def _score_filter_summary(self) -> str:
         default_threshold = self.config.filtering.ai_score_threshold
@@ -579,15 +699,6 @@ class HorizonOrchestrator:
         Returns:
             List[ContentItem]: Deduplicated items
         """
-        def normalize_url(url: str) -> str:
-            parsed = urlparse(str(url))
-            # Strip www prefix, trailing slashes, and fragments
-            host = parsed.hostname or ""
-            if host.startswith("www."):
-                host = host[4:]
-            path = parsed.path.rstrip("/")
-            return f"{host}{path}"
-
         # Group by normalized URL
         url_groups: Dict[str, List[ContentItem]] = {}
         for item in items:
@@ -623,77 +734,38 @@ class HorizonOrchestrator:
         return merged
 
     async def merge_topic_duplicates(self, items: List[ContentItem]) -> List[ContentItem]:
-        """Merge items covering the same topic using AI semantic deduplication.
+        """Merge high-confidence current-run duplicates using AI event deduplication.
 
         This is a stable stage helper for integrations such as MCP.
 
-        Sends all item titles, tags, and summaries to AI in a single call.
-        Items must already be sorted by ai_score descending so that the first
-        item in each duplicate group is always the highest-scored one.
-        Content (comments) from duplicate items is merged into the primary.
+        Candidate items are grouped into bounded category/time batches. The AI
+        distinguishes identical events from follow-ups and related topics.
+        Content from duplicates is merged into the primary representative.
 
         Falls back to returning items unchanged if the AI call fails.
         """
         if len(items) <= 1:
             return items
-
-        from .ai.prompts import TOPIC_DEDUP_SYSTEM, TOPIC_DEDUP_USER
-        from .ai.utils import parse_json_response
-
-        # Build the item list for the prompt
-        lines = []
-        for i, item in enumerate(items):
-            tags = ", ".join(item.ai_tags) if item.ai_tags else "—"
-            summary = item.ai_summary or "—"
-            lines.append(f"[{i}] {item.title}\n    Tags: {tags}\n    Summary: {summary}")
-        items_text = "\n\n".join(lines)
-
+        config = self._dedup_config()
+        if not config.enabled:
+            return items
         try:
             ai_client = create_ai_client(self.config.ai)
-            response = await ai_client.complete(
-                system=TOPIC_DEDUP_SYSTEM,
-                user=TOPIC_DEDUP_USER.format(items=items_text),
-            )
-            result = parse_json_response(response)
-            if result is None:
-                self.console.print("[yellow]  dedup: could not parse AI response, skipping[/yellow]")
-                return items
-
-            duplicate_groups = result.get("duplicates", [])
+            result = await self._make_deduplicator(ai_client).deduplicate_current(items)
+            self._last_dedup_audit["current"] = result["audit"]
+            would_remove = len(result["audit"].get("would_remove_ids", []))
+            if would_remove:
+                action = "would remove" if config.mode == "audit" else "removed"
+                self.console.print(f"🧹 Current-run dedup {action} {would_remove} duplicates")
+            if result["audit"].get("errors"):
+                self.console.print(
+                    "[yellow]  dedup completed with pass-through errors; "
+                    "affected items were retained[/yellow]"
+                )
+            return result["items"]
         except Exception as e:
             self.console.print(f"[yellow]  dedup: AI call failed ({e}), skipping[/yellow]")
             return items
-
-        if not duplicate_groups:
-            return items
-
-        # Build a set of indices to drop (all non-primary duplicates)
-        drop_indices: set[int] = set()
-        for group in duplicate_groups:
-            if not isinstance(group, list) or len(group) < 2:
-                continue
-            primary_idx = group[0]
-            if primary_idx < 0 or primary_idx >= len(items):
-                continue
-            primary = items[primary_idx]
-            for dup_idx in group[1:]:
-                if not isinstance(dup_idx, int) or dup_idx < 0 or dup_idx >= len(items):
-                    continue
-                if dup_idx == primary_idx:
-                    continue
-                dup = items[dup_idx]
-                # Merge comments/content from the duplicate into the primary
-                if dup.content:
-                    if not primary.content or dup.content not in primary.content:
-                        label = dup.source_type.value
-                        primary.content = (primary.content or "") + f"\n\n--- From {label} ---\n{dup.content}"
-                self.console.print(
-                    f"   [dim]dedup: keep [{primary_idx}] {primary.title}[/dim]\n"
-                    f"   [dim]       drop [{dup_idx}] {dup.title}[/dim]"
-                )
-                drop_indices.add(dup_idx)
-
-        return [item for i, item in enumerate(items) if i not in drop_indices]
 
     async def _expand_twitter_discussion(self, items: List[ContentItem]) -> None:
         """Second-stage: fetch reply text for important Twitter items and re-analyze.

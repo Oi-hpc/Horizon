@@ -113,6 +113,14 @@
     "ai_score_threshold": 6.0,
     "time_window_hours": 24
   },
+  "dedup": {
+    "enabled": true,
+    "mode": "audit",
+    "history_days": 7,
+    "candidate_window_hours": 72,
+    "max_ai_batch": 40,
+    "min_confidence": 0.9
+  },
   "exports": {
     "enabled": true,
     "profile": "selected-news",
