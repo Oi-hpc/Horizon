@@ -1,24 +1,77 @@
 """AI prompts for content analysis and summarization."""
 
-TOPIC_DEDUP_SYSTEM = """You are a news deduplication assistant. Identify groups of news items that cover the exact same real-world event, release, or announcement.
+TOPIC_DEDUP_SYSTEM = """You are a conservative news event deduplication editor.
 
-Rules:
-- Group items ONLY if they report on the identical event (same product release, same incident, same announcement)
-- Items about the same product but different events are NOT duplicates ("Gemma 4 released" vs "Gemma 4 jailbroken")
-- Err on the side of keeping items separate when unsure"""
+Decide whether items describe the same real-world event, not merely the same broad
+topic, company, product, or policy area.
 
-TOPIC_DEDUP_USER = """The following news items have already been sorted by importance score (descending). Identify which items are duplicates of each other.
+Relations:
+- same_event: the same release, incident, announcement, decision, or transaction;
+  these may be merged only when confidence is high.
+- follow_up: the same event has a material new fact, result, date, decision, or
+  consequence; keep it as a separate update.
+- same_topic_different_event: related subject but a different event; keep separate.
+- unrelated: no meaningful event relationship; keep separate.
+
+Use title, publication time, source, URL, tags, summary, and content. Compare the
+main actor, action, object, location, time, version, and numbers. Do not merge two
+items just because they mention the same product. When uncertain, use a separate
+group and a lower confidence.
+
+Return one decision for every input item. Items in the same group must have the same
+group_id. Use a concise stable event_key for same_event/follow_up groups."""
+
+TOPIC_DEDUP_USER = """The following news items are sorted by importance score descending.
 
 {items}
 
-Return a JSON object listing only the groups that contain duplicates (2+ items). Each group is a list of indices; the first index in each group is the primary item to keep.
+Respond with valid JSON only:
+{{
+  "decisions": [
+    {{
+      "index": 0,
+      "group_id": "g1",
+      "event_key": "short canonical event description",
+      "relation": "primary|same_event|follow_up|same_topic_different_event|unrelated",
+      "confidence": 0.0,
+      "reason": "brief evidence-based explanation"
+    }}
+  ]
+}}
+
+The primary item in a same_event group should be the most authoritative or useful
+item, normally the first/highest-scored item. Do not mark follow_up as same_event."""
+
+HISTORICAL_DEDUP_SYSTEM = """You compare current news with previously reported event representatives.
+
+Be conservative. Match only when the current item describes the same real-world
+event as a historical item. The same company, product, person, or policy topic is
+not enough. A current item is a follow_up when it contains a material new fact,
+number, decision, date, result, or consequence. If it adds no material fact, it is
+an old_repeat and can be suppressed when confidence is high.
+
+Return a decision for every current item. If there is no historical match, use
+relation=unrelated and historical_index=-1."""
+
+HISTORICAL_DEDUP_USER = """Current candidate items:
+{current_items}
+
+Previously reported event representatives:
+{history_items}
 
 Respond with valid JSON only:
 {{
-  "duplicates": [[<primary_idx>, <dup_idx>, ...], ...]
-}}
-
-If there are no duplicates at all, return: {{"duplicates": []}}"""
+  "matches": [
+    {{
+      "current_index": 0,
+      "historical_index": 0,
+      "relation": "old_repeat|follow_up|unrelated",
+      "material_update": false,
+      "confidence": 0.0,
+      "reason": "brief evidence-based explanation"
+    }}
+  ]
+}}"""
 
 CONTENT_ANALYSIS_SYSTEM = """You are an expert content curator helping filter important information for a reader interested in AI, semiconductors, global affairs, China, Chinese government policy interpretation, livelihood, finance, markets, housing/real estate, Shenzhen local news, and software engineering.
 

@@ -351,6 +351,41 @@ class FilteringConfig(BaseModel):
     category_limits: Dict[str, int] = Field(default_factory=dict)
 
 
+class DedupConfig(BaseModel):
+    """Configuration for current-run and historical news deduplication."""
+
+    enabled: bool = True
+    # ``audit`` records decisions without changing the output; ``enforce`` drops
+    # high-confidence duplicates.
+    mode: str = "audit"
+    history_days: int = 7
+    candidate_window_hours: int = 72
+    max_ai_batch: int = 40
+    min_confidence: float = 0.9
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: str) -> str:
+        allowed = {"audit", "enforce"}
+        if v not in allowed:
+            raise ValueError(f"dedup.mode must be one of {allowed}, got '{v}'")
+        return v
+
+    @field_validator("history_days", "candidate_window_hours", "max_ai_batch")
+    @classmethod
+    def validate_positive_int(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("dedup duration and batch settings must be greater than 0")
+        return v
+
+    @field_validator("min_confidence")
+    @classmethod
+    def validate_confidence(cls, v: float) -> float:
+        if not 0.0 <= v <= 1.0:
+            raise ValueError("dedup.min_confidence must be between 0 and 1")
+        return v
+
+
 class Config(BaseModel):
     """Main configuration model."""
 
@@ -358,6 +393,7 @@ class Config(BaseModel):
     ai: AIConfig
     sources: SourcesConfig
     filtering: FilteringConfig
+    dedup: DedupConfig = Field(default_factory=DedupConfig)
     email: Optional[EmailConfig] = None
     webhook: Optional[WebhookConfig] = None
     exports: ExportConfig = Field(default_factory=ExportConfig)

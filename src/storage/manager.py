@@ -58,10 +58,13 @@ class StorageManager:
         self.config_path = Path(config_path) if config_path else self.data_dir / "config.json"
         self.summaries_dir = self.data_dir / "summaries"
         self.exports_dir = self.data_dir / "exports"
+        self.state_dir = self.data_dir / "state"
+        self.dedup_history_path = self.state_dir / "dedup_history.json"
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.summaries_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
 
     def load_config(self) -> Config:
         if not self.config_path.exists():
@@ -130,6 +133,36 @@ class StorageManager:
                 f.write("\n")
 
         return dated_path, latest_path
+
+    def load_dedup_history(self) -> dict[str, Any]:
+        """Load the persisted event representatives used for historical deduplication."""
+        if not self.dedup_history_path.exists():
+            return {"version": 1, "events": []}
+
+        try:
+            with open(self.dedup_history_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {"version": 1, "events": []}
+
+        if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+            return {"version": 1, "events": []}
+        return data
+
+    def save_dedup_history(self, history: dict[str, Any]) -> Path:
+        """Persist deduplication history as a small, human-readable JSON artifact."""
+        with open(self.dedup_history_path, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        return self.dedup_history_path
+
+    def save_dedup_audit(self, date: str, payload: dict[str, Any]) -> Path:
+        """Save the decisions made by deduplication in an inspectable artifact."""
+        path = self.exports_dir / f"dedup-audit-{date}.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        return path
 
     def load_subscribers(self) -> list:
         """Loads the list of email subscribers."""
